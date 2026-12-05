@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -85,9 +87,9 @@ def _parse_int(s: str) -> Optional[int]:
         return None
 
 
-def _parse_value(s: str) -> Optional[int]:
+def _parse_value(s: str) -> Optional[float]:
     """Parse currency amounts supporting K (x1,000), M (x1,000,000), 万 (x10,000), and commas."""
-    txt = s.strip().replace(",", "").replace(" ", "")
+    txt = unicodedata.normalize("NFKC", s).strip().replace(",", "").replace(" ", "")
     m = re.search(r"(\d+(?:\.\d+)?)\s*([kKmM万])?", txt)
     if not m:
         return None
@@ -102,7 +104,48 @@ def _parse_value(s: str) -> Optional[int]:
         num *= 1_000_000.0
     elif unit == "万":
         num *= 10_000.0
-    return int(round(num))
+    return num
+
+
+def _reference_range(frame_bgr, entries) -> Tuple[Optional[int], Optional[int]]:
+    # Use only the amount row of the estimate pill. The title is above it;
+    # URLs and text in a covering window may also fall inside the larger OCR ROI.
+    separator = r"[~～—-]"
+    if not any("参考估值" in t or re.search(separator, t) for _, _, t, _ in entries):
+        return None, None
+    tokens = [t.replace(" ", "") for x, y, t, _ in sorted(entries)
+              if 300 < x < 605 and 118 <= y <= 135 and re.search(r"\d", t)]
+    amounts = [t for t in tokens if len(re.findall(r"\d", t)) >= 3]
+    if len(amounts) == 1:
+        parts = re.split(separator, amounts[0])
+    elif len(amounts) == 2:
+        parts = [re.split(separator, amounts[0])[0], re.split(separator, amounts[1])[-1]]
+    else:
+        return None, None
+    # Dots can be misread thousands separators. Never strip arbitrary characters
+    # from a damaged token: that can turn a clipped leading digit into a valid price.
+    if len(parts) != 2:
+        return None, None
+    low, high = parts
+    high = high.removesuffix("个").rstrip("↑")
+    number = r"(?:\d{1,3}(?:[,.]\d{3})+|\d+)"
+    if not all(re.fullmatch(number, part) for part in (low, high)):
+        return None, None
+    lower = int(re.sub(r"[,.]", "", low))
+    upper = int(re.sub(r"[,.]", "", high))
+    if lower > upper:
+        return None, None
+    # Both amounts have bright strokes across the lower half of the digits.
+    # A window bar can hide these strokes while leaving the title and digit tops.
+    for x in (350, 460):
+        band = _crop_scaled(frame_bgr, x, 131, x + 80, 136)
+        if not band.size:
+            return None, None
+        gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+        dark, light = np.percentile(gray, [10, 95], axis=1)
+        if np.median(light - dark) < 30:
+            return None, None
+    return lower, upper
 
 
 class BoardVisionParser:
@@ -114,6 +157,15 @@ class BoardVisionParser:
     ) -> None:
         # Limit ONNXRuntime CPU threads so OCR never hogs all cores or hurts game FPS
         self.ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+        self.reveal_events: List[dict] = []
+        self.ocr_trace = None
+        self.header_ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+        self.header_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='header-ocr')
+        self._roi_cache = {}
+        self._recent_card_regions = set()
+        self.applied_check = _imread_unicode(
+            DEFAULT_TEMPLATE_DIR / "applied-check.png", cv2.IMREAD_GRAYSCALE
+        )
         self.templates: Dict[int, np.ndarray] = {}
         for cid, fname in TEMPLATE_FILES.items():
             p = template_dir / fname
@@ -443,11 +495,36 @@ class BoardVisionParser:
         items.sort(key=lambda it: (it.r0, it.c0))
         return items
 
+    def read_amount_line(self, image, region):
+        crop = _crop_scaled(image, *region)
+        result, _ = self.ocr(crop, use_det=False, use_cls=False)
+        return result[0][0].strip() if result and result[0][1] >= 0.80 else ""
+
     def _ocr_roi(self, frame_bgr: np.ndarray, x0: int, y0: int, x1: int, y1: int):
-        crop = _crop_scaled(frame_bgr, x0, y0, x1, y1)
-        res, _ = self.ocr(crop)
+        out, trace = self._read_roi(frame_bgr, (x0, y0, x1, y1), self.ocr)
+        if self.ocr_trace is not None:
+            self.ocr_trace.append(trace)
+        return out
+
+    def _read_roi(self, frame_bgr, roi, engine):
+        started = time.perf_counter()
+        x0, y0, x1, y1 = roi
+        crop = _crop_scaled(frame_bgr, *roi)
+        cached = self._roi_cache.get(roi)
+        hit = cached is not None and cached[0] == frame_bgr.shape and np.array_equal(crop, cached[1])
+        if hit:
+            res, tokens = cached[2:]
+        else:
+            res, _ = engine(crop)
+            tokens = [{"text": t, "confidence": round(float(s), 3),
+                       "box_crop_px": np.asarray(b).tolist()} for b, t, s in (res or [])]
+            self._roi_cache[roi] = (frame_bgr.shape, crop.copy(), res, tokens)
+        ended = time.perf_counter()
+        trace = {"roi": list(roi), "start_t": started, "end_t": ended,
+                 "ms": round((ended-started)*1000, 1),
+                 "cached": hit, "tokens": tokens}
         if not res:
-            return []
+            return [], trace
         h, w = frame_bgr.shape[:2]
         sx, sy = REF_W / w, REF_H / h
         out = []
@@ -456,8 +533,8 @@ class BoardVisionParser:
                 continue
             bx = x0 + (min(p[0] for p in box) + max(p[0] for p in box)) * 0.5 * sx
             by = y0 + (min(p[1] for p in box) + max(p[1] for p in box)) * 0.5 * sy
-            out.append((bx, by, txt.strip(), float(score)))
-        return out
+            out.append((bx, by, unicodedata.normalize("NFKC", txt).strip(), float(score)))
+        return out, trace
 
     def _looks_like_auction_ui(self, frame_bgr: np.ndarray) -> bool:
         """Ultra-fast (<0.5ms) pixel pre-check before running any OCR.
@@ -485,8 +562,15 @@ class BoardVisionParser:
                     return "debrief", 0, "结算", None, None
             return "idle", 0, "", None, None
 
-        top_items = self._ocr_roi(frame_bgr, 430, 15, 1000, 70)
-        top_text = " ".join(t for _, _, t, _ in top_items)
+        # The performance overlay occupies the strip above y=23 in the 720p reference.
+        # Separate inference sessions: RapidOCR mutates its detector during a call.
+        header = self.header_worker.submit(self._read_roi, frame_bgr, (430, 24, 1000, 70), self.header_ocr)
+        ref_items, ref_trace = self._read_roi(frame_bgr, (250, 70, 650, 160), self.ocr)
+        top_items, top_trace = header.result()
+        if self.ocr_trace is not None:
+            self.ocr_trace.extend((top_trace, ref_trace))
+        top_text = "".join(t for _, _, t, _ in top_items).replace(" ", "")
+        top_text = top_text.replace("公共线集", "公共线索").replace("回哈", "回合")
 
         # Check if debrief/settlement screen
         if "盲盒价值" in top_text or "DEBRIEF" in top_text:
@@ -508,33 +592,7 @@ class BoardVisionParser:
         # Check if clue modal is open (记录 / 表格 at top right)
         is_clue_modal = ("记录" in top_text and "表格" in top_text)
 
-        # Read reference estimate (always visible when in auction!)
-        ref_items = self._ocr_roi(frame_bgr, 250, 70, 650, 160)
-        ref_text = " ".join(t for _, _, t, _ in ref_items)
-        ref_min: Optional[int] = None
-        ref_max: Optional[int] = None
-        if "参考估值" in ref_text or "~" in ref_text or "～" in ref_text:
-            val_tokens = sorted(
-                [
-                    (bx, t)
-                    for bx, by, t, _ in ref_items
-                    if by > 108 and len(re.sub(r"[^\d]", "", t)) >= 3
-                ],
-                key=lambda x: x[0],
-            )
-            if len(val_tokens) == 1:
-                m_ref = re.search(r"([\d,]+)\s*[~～\-—]\s*([\d,]+)", val_tokens[0][1])
-                if m_ref:
-                    ref_min = _parse_int(m_ref.group(1))
-                    ref_max = _parse_int(m_ref.group(2))
-            elif len(val_tokens) >= 2:
-                # RapidOCR can split as ("2,510,150", "0~8,737,650") OR ("1,432,311 ~ 8", "8,984,350")
-                left_part = re.split(r"[~～\-—]", val_tokens[0][1])[0]
-                right_part = re.split(r"[~～\-—]", val_tokens[-1][1])[-1]
-                ref_min = _parse_int(left_part)
-                ref_max = _parse_int(right_part)
-                if ref_min is not None and ref_max is not None and ref_min > ref_max:
-                    ref_min = None
+        ref_min, ref_max = _reference_range(frame_bgr, ref_items)
 
         if ref_min is None and round_num == 0 and not phase:
             if check_debrief:
@@ -629,7 +687,7 @@ class BoardVisionParser:
                 elif 860 <= bx < 975:
                     val = _parse_value(txt)
                     if val is not None and (val == 0 or val >= 300) and "?" not in txt and "？" not in txt:
-                        stat.total_value = val
+                        stat.total_value = int(round(val))
                 elif 975 <= bx < 1095:
                     val = _parse_value(txt)
                     if val is not None and (val == 0 or val >= 300) and "?" not in txt and "？" not in txt:
@@ -712,14 +770,89 @@ class BoardVisionParser:
                     cur = clues.by_cell_size.setdefault(sz, StatRow())
                     self._merge_stat(cur, stat)
 
-    def parse_clue_texts(self, frame_bgr: np.ndarray, clues: AggregateClues, roi: Tuple[int, int, int, int]) -> None:
+    def checked_card_text_regions(self, frame_bgr: np.ndarray) -> list[tuple[int, int, int, int]]:
+        """Locate each applied stamp in the three card slots, returning only its description."""
+        if self.applied_check is None:
+            return []
+        panel = _crop_scaled(frame_bgr, 1100, 190, 1240, 560)
+        canonical = cv2.resize(panel, (140, 370), interpolation=cv2.INTER_AREA)
+        green = cv2.inRange(cv2.cvtColor(canonical, cv2.COLOR_BGR2HSV),
+                            (44, 80, 40), (84, 255, 255))
+        regions = []
+        for stamp_y in (213, 357, 502):
+            start = stamp_y - 190 - 15
+            scores = cv2.matchTemplate(green[start:start + 64], self.applied_check,
+                                       cv2.TM_CCORR_NORMED)
+            _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+            if score >= 0.84:
+                x, y = 1100 + dx, 190 + start + dy
+                regions.append((x - 233, y - 54, x + 72, y + 2))
+        active = set(regions)
+        for retired in self._recent_card_regions - active:
+            self._roi_cache.pop(retired, None)
+        self._recent_card_regions = active
+        return regions
+
+    def parse_clue_texts(self, frame_bgr: np.ndarray, clues: AggregateClues,
+                         roi: Tuple[int, int, int, int], *, public_prompt: bool = False) -> None:
         """Parse natural-language clue sentences from right panel or clue log."""
         entries = self._ocr_roi(frame_bgr, *roi)
         if not entries:
             return
-        # Combine nearby lines into paragraphs
-        lines = [t for _, _, t, _ in sorted(entries, key=lambda e: (e[1], e[0]))]
-        full_text = "".join(lines).replace(" ", "")
+        # Centres are in 720p coordinates. Fragments on one baseline can differ
+        # by a few pixels; wrapped card lines are about 18 pixels apart.
+        lines = []
+        for entry in sorted(entries, key=lambda e: e[1]):
+            if not lines or entry[1] - lines[-1][0][1] > 6:
+                lines.append([])
+            lines[-1].append(entry)
+        text = "".join(e[2] for line in lines for e in sorted(line, key=lambda e: e[0]))
+        full_text = unicodedata.normalize("NFKC", text).replace(" ", "")
+
+        if public_prompt and any(label in full_text for label in ("购买", "竞价", "已达上限", "竞拍价")):
+            return
+
+        full_text = full_text.replace("品品质", "品质")
+        for match in re.finditer(r"随机1件占格最多(?:的)?藏品的价值为(\d+(?:[,\.]\d{3})*)(?![\d,.]\d)", full_text):
+            value = _parse_int(match[1])
+            if value is not None and value not in clues.largest_item_values:
+                clues.largest_item_values.append(value)
+            self.reveal_events.append({"count": 1, "condition": "占格最多", "attributes": ["价值"],
+                                       "value": value, "text": match[0]})
+            self._add_raw(clues, match[0])
+        for match in re.finditer(r"随机1件最高品质藏品的占格数为(\d+)格", full_text):
+            self.reveal_events.append({
+                "count": 1, "condition": "最高品质", "attributes": ["占格数"],
+                "cells": int(match[1]), "text": match[0],
+            })
+            self._add_raw(clues, match[0])
+
+        attr = r"(?:轮廓|品质|品类|完整信息)"
+        condition = r"(?:占格最[多少]|(?:价值|品质)最[高低]|最[高低](?:价值|品质))"
+        reveal = rf"随机(?:显示|揭示)(\d+)件(?:({condition})(?:的)?)?藏品的({attr}(?:[、,和与及]+{attr})*)"
+        for match in re.finditer(reveal, full_text):
+            self.reveal_events.append({
+                "count": int(match[1]),
+                "condition": match[2],
+                "attributes": re.findall(attr, match[3]),
+                "text": match[0],
+            })
+            self._add_raw(clues, match[0])
+
+        categories = "|".join(map(re.escape, NAME_TO_CATEGORY))
+        category_clue = rf"(?<!随机)(?:显示|揭示)(?:所有|全部)?({categories})类藏品的({attr}(?:[、,和与及]+{attr})*)"
+        for match in re.finditer(category_clue, full_text):
+            attributes = re.findall(attr, match[2])
+            cid = NAME_TO_CATEGORY[match[1]]
+            if "轮廓" in attributes and cid not in clues.exhausted_categories:
+                clues.exhausted_categories.append(cid)
+            self.reveal_events.append({
+                "count": None,
+                "condition": match[1] + "类",
+                "attributes": attributes,
+                "text": match[0],
+            })
+            self._add_raw(clues, match[0])
 
         # 1. 所有[CBASZ]级藏品的总占格数为N格
         for m in re.finditer(r"所有([CBASZ])级藏品的总占格数为(\d+)格", full_text):
@@ -729,7 +862,8 @@ class BoardVisionParser:
             self._add_raw(clues, m.group(0))
 
         # 2. 所有[CBASZ]级藏品的总件数为N件
-        for m in re.finditer(r"所有([CBASZ])级藏品的总件数为(\d+)件", full_text):
+        count_phrase = r"总(?:件数|数量)为(\d+)"
+        for m in re.finditer(rf"所有([CBASZ])级藏品的{count_phrase}件", full_text):
             q = LABEL_TO_QUALITY[m.group(1)]
             cur = clues.by_quality.setdefault(q, StatRow())
             cur.count = int(m.group(2))
@@ -745,25 +879,26 @@ class BoardVisionParser:
                 self._add_raw(clues, m.group(0))
 
         # 4. 所有[CBASZ]级藏品的平均单价/平均单件价值为X
-        for m in re.finditer(r"所有([CBASZ])级藏品的平均单[价件价值]*为([\d,]+)", full_text):
+        average_phrase = r"平均单[价件价值]*为(\d+(?:,\d{3})*(?:\.\d+)?)"
+        for m in re.finditer(rf"所有([CBASZ])级藏品的{average_phrase}", full_text):
             q = LABEL_TO_QUALITY[m.group(1)]
-            val = _parse_int(m.group(2))
+            val = _parse_value(m.group(2))
             if val is not None:
                 cur = clues.by_quality.setdefault(q, StatRow())
                 cur.avg_value = float(val)
                 self._add_raw(clues, m.group(0))
 
         # 5. Category clues: XX类藏品...
-        cat_pat = "|".join(NAME_TO_CATEGORY.keys())
-        for m in re.finditer(rf"({cat_pat})类藏品的平均单[价件价值]*为([\d,\.]+)", full_text):
+        cat_pat = categories
+        for m in re.finditer(rf"({cat_pat})类藏品的{average_phrase}", full_text):
             cid = NAME_TO_CATEGORY[m.group(1)]
-            val = _parse_int(m.group(2).split(".")[0])
+            val = _parse_value(m.group(2))
             if val is not None and val >= 300:
                 cur = clues.by_category.setdefault(cid, StatRow())
                 cur.avg_value = float(val)
                 self._add_raw(clues, m.group(0))
 
-        for m in re.finditer(rf"({cat_pat})类藏品的总件数为(\d+)", full_text):
+        for m in re.finditer(rf"({cat_pat})类藏品的{count_phrase}", full_text):
             cid = NAME_TO_CATEGORY[m.group(1)]
             cur = clues.by_category.setdefault(cid, StatRow())
             cur.count = int(m.group(2))
@@ -784,16 +919,16 @@ class BoardVisionParser:
                 self._add_raw(clues, m.group(0))
 
         # 6. 所有占格恰好为N格的藏品，其平均单价为X
-        for m in re.finditer(r"占格恰好为(\d+)格的藏品.*?平均单[价件价值]*为([\d,]+)", full_text):
+        for m in re.finditer(rf"(?:所有)?占格恰好为(\d+)格的藏品.*?{average_phrase}", full_text):
             sz = int(m.group(1))
-            val = _parse_int(m.group(2))
+            val = _parse_value(m.group(2))
             if val is not None:
                 cur = clues.by_cell_size.setdefault(sz, StatRow())
                 cur.avg_value = float(val)
                 self._add_raw(clues, m.group(0))
 
         # 7. Total items in box
-        for m in re.finditer(r"(?:盲盒内|所有)藏品的总件数为(\d+)", full_text):
+        for m in re.finditer(rf"(?:盲盒内|所有)藏品的{count_phrase}", full_text):
             clues.total_items = int(m.group(1))
             self._add_raw(clues, m.group(0))
 
@@ -811,17 +946,33 @@ class BoardVisionParser:
             self._add_raw(clues, m.group(0))
 
         # 9. "All items of quality Q / category C already revealed" -> prune from unknown region!
-        for m in re.finditer(r"(?:已揭示|显示)(?:所有|全部)([CBASZ])级藏品", full_text):
-            q = LABEL_TO_QUALITY[m.group(1)]
-            if q not in clues.exhausted_qualities:
-                clues.exhausted_qualities.append(q)
+        grades = r"[CBASZ](?:级?[、,和与及/]*[CBASZ])*"
+        all_grades = (rf"(?:已揭示|揭示|显示)(?:(?:所有|全部)({grades})级(?:的)?|"
+                      rf"({grades})级(?:品质)?(?:下|的)?(?:所有|全部))(?:藏品|物品)"
+                      rf"(?:的{attr}(?:[、,和与及]+{attr})*|(?!的))")
+        for m in re.finditer(all_grades, full_text, re.I):
+            for label in re.findall("[CBASZ]", (m[1] or m[2]).upper()):
+                q = LABEL_TO_QUALITY[label]
+                if q not in clues.exhausted_qualities:
+                    clues.exhausted_qualities.append(q)
             self._add_raw(clues, m.group(0))
 
-        for m in re.finditer(rf"(?:已揭示|显示)(?:所有|全部)?({cat_pat})(?:品类下|类)?(?:所有|全部)藏品", full_text):
-            cid = NAME_TO_CATEGORY[m.group(1)]
+        category_reveal = (rf"((?:已揭示|显示)(?:所有|全部)?({cat_pat})(?:品类下|类)?(?:所有|全部)藏品)"
+                           rf"(?:的{attr}(?:[、,和与及]+{attr})*(?:信息)?)?")
+        for m in re.finditer(category_reveal, full_text):
+            cid = NAME_TO_CATEGORY[m[2]]
             if cid not in clues.exhausted_categories:
                 clues.exhausted_categories.append(cid)
-            self._add_raw(clues, m.group(0))
+            # A later frame can complete the same sentence after a line wrap.
+            text = m[0]
+            if any(previous.startswith(text) for previous in clues.raw_texts):
+                continue
+            for i, previous in enumerate(clues.raw_texts):
+                if previous.startswith(m[1]) and text.startswith(previous):
+                    clues.raw_texts[i] = text
+                    break
+            else:
+                self._add_raw(clues, text)
 
     @staticmethod
     def _merge_stat(target: StatRow, src: StatRow) -> None:
@@ -836,7 +987,14 @@ class BoardVisionParser:
 
     @staticmethod
     def _add_raw(clues: AggregateClues, text: str) -> None:
-        if text not in clues.raw_texts:
+        # Keep the original OCR tokens in the frame trace. Repeated observations
+        # in the match's clue list may differ only by a thousands separator.
+        def key(s):
+            s = unicodedata.normalize("NFKC", s).replace("其其平均", "其平均")
+            s = s.replace("服饰日用", "日用服饰")
+            return re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+        text = text.replace("其其平均", "其平均")
+        if text not in clues.raw_texts and all(key(t) != key(text) for t in clues.raw_texts):
             clues.raw_texts.append(text)
 
 
@@ -845,14 +1003,18 @@ class MatchStateTracker:
 
     def __init__(self, parser: BoardVisionParser) -> None:
         self.parser = parser
+        self._pending_layout = None
         self.state = MatchState()
         self._last_revealed_count = 0
+        self._last_text_mask = None
         self._last_thumb: Optional[np.ndarray] = None
         self.last_changed: bool = True
 
     def reset(self) -> None:
+        self._pending_layout = None
         self.state = MatchState()
         self._last_revealed_count = 0
+        self._last_text_mask = None
         self._last_thumb = None
         self.last_changed = True
 
@@ -861,11 +1023,26 @@ class MatchStateTracker:
         f720 = _to_720p(frame_bgr)
         roi = f720[75:640, 170:1220]
         thumb = cv2.resize(roi, (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+        # A single changed digit or a short clue disappears in the board-wide thumbnail.
+        # Compare the light text separately, omitting the ticking countdown.
+        areas = [f720[98:146, 250:650], f720[25:67, 680:820],
+                 f720[100:620, 710:1210] if self.state.screen_type in ("clue_log", "clue_table")
+                 else f720[150:550, 890:1205]]
+        text_mask = np.concatenate([cv2.inRange(a, (165,165,165), (255,255,255)).ravel()
+                                    for a in areas])
+        stamp_strip = cv2.cvtColor(f720[190:560, 1100:1240], cv2.COLOR_BGR2HSV)
+        stamp_pixels = cv2.inRange(stamp_strip, (44, 80, 40), (84, 255, 255))
+        text_mask = np.concatenate((text_mask, stamp_pixels.ravel()))
+        prev = self._last_text_mask
+        text_changed = (prev is None or prev.shape != text_mask.shape
+                        or np.count_nonzero(text_mask != prev) >= 12)
+        if text_changed:
+            self._last_text_mask = text_mask
         if self._last_thumb is None:
             self._last_thumb = thumb
             return True
         diff = float(np.abs(thumb - self._last_thumb).mean())
-        if diff < 1.2:
+        if diff < 1.2 and not text_changed:
             return False
         self._last_thumb = thumb
         return True
@@ -874,7 +1051,7 @@ class MatchStateTracker:
         now = time.time()
         changed = self._frame_changed(frame_bgr)
         # Skip heavy OCR/parsing if already in auction and screen hasn't changed
-        if self.state.in_auction and not changed:
+        if self.state.in_auction and not changed and self._pending_layout is None:
             self.last_changed = False
             self.state.last_updated = now
             return self.state
@@ -883,6 +1060,8 @@ class MatchStateTracker:
         screen_type, round_num, phase, ref_min, ref_max = self.parser.detect_screen_and_header(
             frame_bgr, check_debrief=self.state.in_auction
         )
+        previous_layout = self._pending_layout
+        self._pending_layout = None
 
         if screen_type == "idle":
             self.state.screen_type = "idle"
@@ -924,17 +1103,33 @@ class MatchStateTracker:
         # When '已有线索' (clue_table / clue_log) is open, skip board parsing and only read clues.
         if screen_type == "board" and self.parser.is_board_complete(frame_bgr):
             board_items = self.parser.parse_board(frame_bgr)
-            if len(board_items) >= max(0, self._last_revealed_count - 2):
-                self.state.board_items = board_items
-                self._last_revealed_count = len(board_items)
+            occupied = np.zeros((10, 12), dtype=bool)
+            for b in board_items:
+                region = occupied[b.r0:b.r1+1, b.c0:b.c1+1]
+                if region.any():
+                    break
+                region[:] = True
+            else:
+                layout = tuple(sorted((b.r0, b.c0, b.r1, b.c1) for b in board_items))
+                if len(layout) >= self._last_revealed_count - 2 or layout == previous_layout:
+                    self.state.board_items = board_items
+                    self._last_revealed_count = len(board_items)
+                elif layout:
+                    self._pending_layout = layout
 
         # Parse clues depending on screen type
         if screen_type == "clue_table":
             self.parser.parse_clue_table(frame_bgr, self.state.clues)
         elif screen_type == "clue_log":
             self.parser.parse_clue_texts(frame_bgr, self.state.clues, (710, 100, 1210, 620))
-        elif screen_type == "board" and phase in ("公共线索", "抢拍阶段"):
-            self.parser.parse_clue_texts(frame_bgr, self.state.clues, (870, 150, 1180, 320))
+        elif screen_type == "board":
+            checked_cards = self.parser.checked_card_text_regions(frame_bgr)
+            for region in checked_cards:
+                self.parser.parse_clue_texts(frame_bgr, self.state.clues, region)
+            if phase in ("公共线索", "抢拍阶段") and not checked_cards:
+                # A phase label can change while the old shop panel is still sliding out.
+                self.parser.parse_clue_texts(frame_bgr, self.state.clues, (870, 150, 1210, 320),
+                                             public_prompt=True)
 
         self.state.last_updated = now
         return self.state

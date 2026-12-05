@@ -17,3 +17,6 @@ temp-files/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local OCR and timing traces
+/logs/

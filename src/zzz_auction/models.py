@@ -23,6 +23,7 @@ CATEGORY_NAMES: Dict[int, str] = {
 }
 
 NAME_TO_CATEGORY: Dict[str, int] = {v: k for k, v in CATEGORY_NAMES.items()}
+NAME_TO_CATEGORY["服饰日用"] = NAME_TO_CATEGORY["日用服饰"]
 
 
 class Collectible(BaseModel):
@@ -77,6 +78,7 @@ class AggregateClues(BaseModel):
     total_items: Optional[int] = None
     highest_quality: Optional[int] = None
     highest_quality_cells: Optional[int] = None
+    largest_item_values: List[int] = Field(default_factory=list)
     exhausted_qualities: List[int] = Field(default_factory=list)
     exhausted_categories: List[int] = Field(default_factory=list)
     ref_min: Optional[int] = None
@@ -116,12 +118,18 @@ class HistogramBin(BaseModel):
 
 
 class PredictionResult(BaseModel):
+    min_hidden_by_size: Dict[int, int] = Field(default_factory=dict)
+    visible_box_estimate: bool = False
+    extra_items_iqr: Optional[tuple[int, int]] = None
+    extra_items_p98: Optional[int] = None
     expected_total: float
     median_total: float
     p10: float
     p25: float
     p75: float
     p90: float
+    p98: Optional[float] = None
+    p98_unavailable_reason: Optional[str] = None
     known_expected: float
     known_min: int
     known_max: int
