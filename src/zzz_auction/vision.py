@@ -18,6 +18,7 @@ from .models import (
     CATEGORY_NAMES,
     LABEL_TO_QUALITY,
     MatchState,
+    RankReveal,
     NAME_TO_CATEGORY,
     StatRow,
 )
@@ -191,17 +192,24 @@ class BoardVisionParser:
             img = _imread_unicode(p, cv2.IMREAD_COLOR)
             if img is None:
                 continue
-            # Precompute 32x32 BGR feature vector excluding bottom-right 10x10 quality badge
+            # Precompute 32x32 BGR and grayscale structure vectors excluding bottom-right 10x10 quality badge
             s32 = cv2.resize(img, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+            g32 = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            g32 = cv2.resize(g32, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
             mask = np.ones((32, 32), dtype=bool)
             mask[21:, 21:] = False
             vec = s32[mask].reshape(-1)
             vec = vec - vec.mean()
             norm = float(np.linalg.norm(vec))
-            if norm > 1e-6:
+            gvec = g32[mask].reshape(-1)
+            gvec = gvec - gvec.mean()
+            gnorm = float(np.linalg.norm(gvec))
+            if norm > 1e-6 and gnorm > 1e-6:
                 vec /= norm
+                gvec /= gnorm
                 rec_copy = dict(rec)
                 rec_copy["vec"] = vec
+                rec_copy["gvec"] = gvec
                 self.sprites.append(rec_copy)
 
     def _match_full_sprite(
@@ -228,27 +236,48 @@ class BoardVisionParser:
         if sq.size == 0:
             return None
         s32 = cv2.resize(sq, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+        g32 = cv2.resize(cv2.cvtColor(sq, cv2.COLOR_BGR2GRAY), (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
         mask = np.ones((32, 32), dtype=bool)
         mask[21:, 21:] = False
         vec = s32[mask].reshape(-1)
         vec = vec - vec.mean()
         norm = float(np.linalg.norm(vec))
-        if norm < 1e-6:
+        gvec = g32[mask].reshape(-1)
+        gvec = gvec - gvec.mean()
+        gnorm = float(np.linalg.norm(gvec))
+        if norm < 1e-6 or gnorm < 1e-6:
             return None
         vec /= norm
+        gvec /= gnorm
 
         best_rec = None
-        best_score = 0.0
+        best_bgr = -1.0
+        best_gray = -1.0
+        second_bgr = -1.0
         for rec in self.sprites:
             if rec["rows"] != rows or rec["cols"] != cols:
                 continue
             if quality is not None and rec["quality"] != quality:
                 continue
-            sc = float(np.dot(vec, rec["vec"]))
-            if sc > best_score:
-                best_score = sc
+            sc_bgr = float(np.dot(vec, rec["vec"]))
+            sc_gray = float(np.dot(gvec, rec["gvec"]))
+            if sc_bgr > best_bgr:
+                second_bgr = best_bgr
+                best_bgr = sc_bgr
+                best_gray = sc_gray
                 best_rec = rec
-        return best_rec if best_score >= 0.58 else None
+            elif sc_bgr > second_bgr:
+                second_bgr = sc_bgr
+
+        # Require strong color + grayscale structure match AND clear margin over runner-up
+        # (prevents false matches caused purely by sharing the same red/gold quality background)
+        if best_rec is None:
+            return None
+        if best_bgr < 0.76 or best_gray < 0.72:
+            return None
+        if second_bgr > 0 and (best_bgr - second_bgr) < 0.06:
+            return None
+        return best_rec
 
     def _classify_cell_color(self, hsv_720: np.ndarray, r: int, c: int) -> Tuple[str, Optional[int]]:
         """Classify cell (r, c) into ('empty'|'grey'|'q', quality_or_None)."""
@@ -395,6 +424,10 @@ class BoardVisionParser:
         # when the '已有线索' drawer slides out, it covers this bezel with dark/occluded UI!
         bezel = float(np.median(v[165:600, 723:730]))
         if bezel < 35 or (bezel - right_edge) < 22:
+            return False
+        # Round transitions dim the whole game, including its fixed silver
+        # bezel and white estimate text. Cell colours in that frame are invalid.
+        if bezel < 80 and np.percentile(v[93:143, 270:640], 99) < 175:
             return False
         return True
 
@@ -1004,6 +1037,7 @@ class MatchStateTracker:
     def __init__(self, parser: BoardVisionParser) -> None:
         self.parser = parser
         self._pending_layout = None
+        self._rank_frame = None
         self.state = MatchState()
         self._last_revealed_count = 0
         self._last_text_mask = None
@@ -1012,6 +1046,7 @@ class MatchStateTracker:
 
     def reset(self) -> None:
         self._pending_layout = None
+        self._rank_frame = None
         self.state = MatchState()
         self._last_revealed_count = 0
         self._last_text_mask = None
@@ -1064,6 +1099,7 @@ class MatchStateTracker:
         self._pending_layout = None
 
         if screen_type == "idle":
+            self._rank_frame = None
             self.state.screen_type = "idle"
             self.state.in_auction = False
             self.state.last_updated = now
@@ -1100,6 +1136,8 @@ class MatchStateTracker:
             self.state.clues.ref_max = ref_max
 
         # Only parse board when on main board screen AND the 12x10 board is completely unoccluded!
+        accepted = None
+        previous_rank_frame, self._rank_frame = self._rank_frame, None
         # When '已有线索' (clue_table / clue_log) is open, skip board parsing and only read clues.
         if screen_type == "board" and self.parser.is_board_complete(frame_bgr):
             board_items = self.parser.parse_board(frame_bgr)
@@ -1113,6 +1151,7 @@ class MatchStateTracker:
                 layout = tuple(sorted((b.r0, b.c0, b.r1, b.c1) for b in board_items))
                 if len(layout) >= self._last_revealed_count - 2 or layout == previous_layout:
                     self.state.board_items = board_items
+                    accepted = board_items
                     self._last_revealed_count = len(board_items)
                 elif layout:
                     self._pending_layout = layout
@@ -1124,8 +1163,26 @@ class MatchStateTracker:
             self.parser.parse_clue_texts(frame_bgr, self.state.clues, (710, 100, 1210, 620))
         elif screen_type == "board":
             checked_cards = self.parser.checked_card_text_regions(frame_bgr)
+            events_by_slot = {}
             for region in checked_cards:
+                start = len(self.parser.reveal_events)
                 self.parser.parse_clue_texts(frame_bgr, self.state.clues, region)
+                events_by_slot[round((region[1] - 160) / 144)] = self.parser.reveal_events[start:]
+            if accepted is not None:
+                outlines = {(b.r0, b.c0, b.r1, b.c1) for b in accepted if b.has_outline}
+                markers = {(b.r0, b.c0) for b in accepted if not b.has_outline}
+                slots = set(events_by_slot)
+                context = (self.state.round_num, self.state.phase)
+                if previous_rank_frame and previous_rank_frame[0] == context:
+                    _, old_outlines, old_markers, old_slots = previous_rank_frame
+                    new_slots, added = slots - old_slots, outlines - old_outlines
+                    if (len(new_slots) == len(added) == 1 and old_slots <= slots
+                            and old_outlines <= outlines and markers <= old_markers):
+                        rect = next(iter(added))
+                        r0, c0, r1, c1 = rect
+                        if all(r0 <= r <= r1 and c0 <= c <= c1 for r, c in old_markers - markers):
+                            self._bind_rank(rect, events_by_slot[next(iter(new_slots))])
+                self._rank_frame = context, outlines, markers, slots
             if phase in ("公共线索", "抢拍阶段") and not checked_cards:
                 # A phase label can change while the old shop panel is still sliding out.
                 self.parser.parse_clue_texts(frame_bgr, self.state.clues, (870, 150, 1210, 320),
@@ -1133,3 +1190,15 @@ class MatchStateTracker:
 
         self.state.last_updated = now
         return self.state
+
+    def _bind_rank(self, rect, events):
+        kinds = {"最高品质": "quality", "品质最高": "quality",
+                 "最高价值": "value", "价值最高": "value"}
+        if len(events) != 1:
+            return
+        event = events[0]
+        kind = kinds.get(event["condition"])
+        if kind and event["count"] == 1 and "轮廓" in event["attributes"]:
+            reveals = self.state.clues.rank_reveals
+            if not any(r.kind == kind and r.rect == rect for r in reveals):
+                reveals.append(RankReveal(kind=kind, rect=rect, text=event["text"]))

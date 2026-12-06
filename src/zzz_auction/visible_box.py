@@ -6,7 +6,7 @@ from math import inf
 import numpy as np
 
 
-def visible_box_samples(board, pools, catalog, clues, rng, n, *, with_mass=False):
+def visible_box_samples(board, pools, catalog, clues, rng, n, *, with_mass=False, ranks=None):
     """Sample catalog combinations conditional on all supported aggregate clues."""
     if clues.total_items is not None and clues.total_items != len(board):
         return None
@@ -55,7 +55,7 @@ def visible_box_samples(board, pools, catalog, clues, rng, n, *, with_mass=False
         for delta, items in buckets.items():
             weights = np.array([catalog.item_weight(it) for it in items])
             mass = float(weights.sum())
-            group.append((delta, mass, [it.value for it in items], weights / mass))
+            group.append((delta, mass, items, weights / mass))
         total_mass = sum(option[1] for option in group)
         groups.append([(d, w/total_mass, v, p) for d, w, v, p in group])
     # Finish the most local constraints first (e.g. the three four-cell items)
@@ -97,6 +97,9 @@ def visible_box_samples(board, pools, catalog, clues, rng, n, *, with_mass=False
         if not evidence:
             return None
         samples = np.zeros(n)
+        maxima = {kind: np.zeros(n) for _, kind in ranks or ()}
+        ties = {kind: np.zeros(n, dtype=int) for kind in maxima}
+        anchors = {key: np.zeros(n) for key in ranks or ()}
         batches = {zero: np.arange(n)}
         for i, group in enumerate(groups):
             following = defaultdict(list)
@@ -106,10 +109,25 @@ def visible_box_samples(board, pools, catalog, clues, rng, n, *, with_mass=False
                 which = rng.choice(len(group), len(indexes), p=weights/weights.sum())
                 for k in np.unique(which):
                     batch = indexes[which == k]
-                    _, _, values, probs = group[k]
-                    samples[batch] += rng.choice(values, len(batch), p=probs)
+                    _, _, items, probs = group[k]
+                    picks = rng.choice(len(items), len(batch), p=probs)
+                    values = np.array([it.value for it in items])[picks]
+                    samples[batch] += values
+                    for kind, top in maxima.items():
+                        rank = values if kind == "value" else np.array([it.quality for it in items])[picks]
+                        if (order[i], kind) in anchors:
+                            anchors[order[i], kind][batch] = rank
+                        ties[kind][batch] = np.where(rank > top[batch], 1, ties[kind][batch] + (rank == top[batch]))
+                        top[batch] = np.maximum(top[batch], rank)
                     following[after[k]].append(batch)
             batches = {s: np.concatenate(parts) for s,parts in following.items()}
+        if ranks:
+            weights = np.ones(n)
+            for (_, kind), rank in anchors.items():
+                weights *= (rank == maxima[kind]) / ties[kind]
+            if not weights.any():
+                return None
+            return samples, weights, evidence
         return (samples, evidence) if with_mass else samples
     except SearchLimit:
         return None

@@ -27,8 +27,15 @@ from .models import (
 BOARD_ROWS = 10
 BOARD_COLS = 12
 BOARD_CELLS = BOARD_ROWS * BOARD_COLS
+# A row-major prefix covering 7.5 rows is a plausible completed endgame.
+# A gap anywhere before the last outlined cell still rules this branch out.
+MIN_ENDGAME_PREFIX = BOARD_COLS * 7 + BOARD_COLS // 2
 # At P98 this corresponds to about five effective draws in the upper 2%.
 MIN_P98_ESS = 250
+
+
+class NoRankSamples(ValueError):
+    """No complete draw supports the observed ranked reveal."""
 
 
 def _placements(r, c, blocked, all_shapes):
@@ -83,7 +90,7 @@ def _dense_layouts(options, pools, solid_mask, known_count):
         if depth == len(indexes):
             shapes = tuple((h,w) for _,_,h,w in path)
             legal.add(shapes)
-            if known_count or (mask.bit_count() >= 96 and mask == (1 << mask.bit_count()) - 1):
+            if known_count or (mask.bit_count() >= MIN_ENDGAME_PREFIX and mask == (1 << mask.bit_count()) - 1):
                 closed[shapes] = tuple(path)
             return
         i = indexes[depth]
@@ -130,12 +137,12 @@ class AuctionPredictor:
         return values, cells, quals, cats, probs
 
     def _estimate_box_cell_bounds(
-        self, board_items: List[BoardItem], clues: AggregateClues
+        self, board_items: List[BoardItem], clues: AggregateClues, *, packing_floor: int = 96
     ) -> Tuple[int, int]:
         """Estimate [min_total_cells, max_total_cells] using tight-packing rule."""
         # User rule: 12x10 grid, tightly packed top-to-bottom, left-to-right,
         # tail leaves at most ~2 rows empty => typically 96..120 cells.
-        min_cells = 96
+        min_cells = packing_floor
         max_cells = BOARD_CELLS
 
         # From furthest revealed item position
@@ -230,6 +237,13 @@ class AuctionPredictor:
         notes: List[str] = []
         clues = state.clues
         board_items = state.board_items
+        positions = {(b.r0, b.c0, b.r1, b.c1): i for i, b in enumerate(board_items) if b.has_outline}
+        ranks = sorted({(positions[r.rect], r.kind) for r in clues.rank_reveals if r.rect in positions})
+        rank_indices = {i for i, _ in ranks}
+        for i, kind in ranks:
+            b = board_items[i]
+            label = "最高价值" if kind == "value" else "最高品质"
+            notes.append(f"第{b.r0+1}行第{b.c0+1}列的藏品参与全箱{label}约束。")
 
         # 1. Build solid occupancy mask
         solid_mask = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=bool)
@@ -246,6 +260,7 @@ class AuctionPredictor:
         # 2. Resolve candidates for each revealed board item
         item_candidates: List[List[Collectible]] = []
         item_cdfs: List[list[float]] = []
+        proposal_correction = {}
         item_estimates: List[ItemEstimate] = []
 
         known_min_sum = 0
@@ -331,7 +346,20 @@ class AuctionPredictor:
 
             vals, _, _, _, probs = self._build_pool_arrays(cands)
             item_candidates.append(cands)
-            item_cdfs.append(_cdf(probs))
+            proposal = probs
+            if item_index in rank_indices and bi.cells not in clues.by_cell_size:
+                # Sample rare ranks often enough to test them against the unseen items.
+                kind = next(kind for idx, kind in ranks if idx == item_index)
+                masses = defaultdict(float)
+                for it, p in zip(cands, probs):
+                    if p > 0:
+                        masses[getattr(it, kind)] += p
+                balanced = np.array([p / masses[getattr(it, kind)] / len(masses) if p else 0
+                                     for it, p in zip(cands, probs)])
+                proposal = (probs + balanced) / 2
+                proposal_correction[item_index] = np.divide(probs, proposal, out=np.zeros_like(probs),
+                                                            where=proposal > 0)
+            item_cdfs.append(_cdf(proposal))
 
             c_min = int(vals.min())
             c_max = int(vals.max())
@@ -380,11 +408,12 @@ class AuctionPredictor:
         visible_weights = None
         legal_shapes = None
         if placements and (clues.total_items == len(board_items) or
-                           (state.round_num >= 4 and blockers.sum() >= 96)):
+                           (state.round_num >= 4 and blockers.sum() >= MIN_ENDGAME_PREFIX)):
             shape_pools = {i: {(it.rows,it.cols) for it in item_candidates[i]} for i in placements}
             closed, legal_shapes = _dense_layouts(placements, shape_pools, solid_mask,
                                                    clues.total_items == len(board_items))
             values, areas, weights = [], [], []
+            rank_weights = []
             if len(closed) <= 12:
                 for path in closed.values():
                     layout = list(board_items)
@@ -396,9 +425,13 @@ class AuctionPredictor:
                         prior *= (sum(self.catalog.item_weight(it) for it in pool if (it.rows,it.cols)==(h,w))
                                   / sum(self.catalog.item_weight(it) for it in pool))
                     result = visible_box_samples(layout, item_candidates, self.catalog, clues, self.rng,
-                                                 n_sim, with_mass=True)
+                                                 n_sim, with_mass=True, ranks=ranks)
                     if result is not None:
-                        samples, evidence = result
+                        if ranks:
+                            samples, rw, evidence = result
+                            rank_weights.append(rw)
+                        else:
+                            samples, evidence = result
                         values.append(samples)
                         areas.append(sum(b.cells for b in layout))
                         weights.append(prior * evidence)
@@ -406,13 +439,15 @@ class AuctionPredictor:
                 mix = self.rng.choice(len(values), n_sim, p=np.array(weights)/sum(weights))
                 visible_samples = np.array(values)[mix, np.arange(n_sim)]
                 visible_cell_samples = np.array(areas)[mix]
+                if ranks:
+                    visible_weights = np.array(rank_weights)[mix, np.arange(n_sim)]
                 notes.append("虚线藏品按周围空格和图鉴形状展开，已排除越界和互相重叠的布局。")
         elif (outlined and all(b.has_outline for b in board_items)
                 and sum(b.cells for b in board_items) == outlined
                 and (clues.total_items == len(board_items) or outlined == BOARD_CELLS
-                     or (state.round_num >= 4 and outlined >= 96
+                     or (state.round_num >= 4 and outlined >= MIN_ENDGAME_PREFIX
                          and solid_mask.ravel()[:outlined].all()))):
-            if clues.total_items in (None, len(board_items)):
+            if not ranks and clues.total_items in (None, len(board_items)):
                 category_mean = CategoryMean.for_board(board_items, item_candidates, self.catalog, clues)
             if category_mean is not None:
                 values, weights = category_mean.sample([()] * n_sim, self.rng)
@@ -421,8 +456,12 @@ class AuctionPredictor:
                 else:
                     category_mean = None
             if visible_samples is None:
-                visible_samples = visible_box_samples(board_items, item_candidates, self.catalog,
-                                                      clues, self.rng, n_sim)
+                result = visible_box_samples(board_items, item_candidates, self.catalog,
+                                             clues, self.rng, n_sim, ranks=ranks)
+                if ranks and result is not None:
+                    visible_samples, visible_weights, _ = result
+                else:
+                    visible_samples = result
             if visible_samples is None:
                 notes.append("仅用可见藏品未求得满足线索的组合，采用含未知藏品的估算。")
         if visible_samples is not None:
@@ -445,6 +484,8 @@ class AuctionPredictor:
         extra_possible = (visible_samples is not None and blockers.sum() < BOARD_CELLS
                           and clues.total_items != len(board_items))
         if extra_possible:
+            if blockers.sum() < 96:
+                min_box_cells, _ = self._estimate_box_cell_bounds(board_items, clues, packing_floor=outlined + 1)
             min_box_cells = max(min_box_cells, outlined + 1)
         max_q_allowed = clues.highest_quality or 5
 
@@ -597,11 +638,18 @@ class AuctionPredictor:
             size_vals: Dict[int, List[float]] = {}
             members = defaultdict(list)
             drawn_shapes = []
+            anchors = {}
+            correction = 1.0
 
             for i,(cands, cumulative) in enumerate(zip(item_candidates, item_cdfs)):
                 it = marker_draws.get(i)
                 if it is None:
-                    it = cands[bisect_right(cumulative, self.rng.random())]
+                    pick = bisect_right(cumulative, self.rng.random())
+                    it = cands[pick]
+                    if i in proposal_correction:
+                        correction *= proposal_correction[i][pick]
+                if i in rank_indices:
+                    anchors[i] = it
                 if (legal_shapes is not None or check_fit is not None) and i in placements:
                     drawn_shapes.append((it.rows, it.cols))
                 k_val += it.value
@@ -684,7 +732,9 @@ class AuctionPredictor:
             for sz, mean in size_means.items():
                 evidence, replacements = sampler.condition(members[sz], mean)
                 mean_evidence[s] *= evidence
-                for (known, old, _), new in replacements:
+                for (known, old, key), new in replacements:
+                    if known and key[0] in rank_indices:
+                        anchors[key[0]] = new
                     if old.item_id == new.item_id:
                         continue
                     delta = new.value-old.value
@@ -749,7 +799,17 @@ class AuctionPredictor:
             sim_totals[s] = max(float(clues.ref_min or 0), total_v)
             sim_knowns[s] = k_val
             sim_unknowns[s] = max(0.0, sim_totals[s] - k_val)
-            sim_weights[s] = math.exp(max(-30.0, log_w))
+            sim_weights[s] = math.exp(max(-30.0, log_w)) * correction
+            for i, kind in ranks:
+                if kind == "quality":
+                    top = max(q for q, count in q_cnt.items() if count)
+                    matches = anchors[i].quality == top
+                    ties = q_cnt[top]
+                else:
+                    top = max(max(values) for values in size_vals.values())
+                    matches = anchors[i].value == top
+                    ties = sum(values.count(top) for values in size_vals.values())
+                sim_weights[s] *= (1 / ties if matches else 0)
             if extra_possible and u_val == 0:
                 sim_weights[s] = 0
             if ((legal_shapes is not None and tuple(drawn_shapes) not in legal_shapes)
@@ -794,6 +854,8 @@ class AuctionPredictor:
         # Normalize importance weights
         w_sum = sim_weights.sum()
         if w_sum <= 0:
+            if ranks:
+                raise NoRankSamples("本批模拟未命中已定位的最高品质或最高价值线索")
             constraints_matched = False
             sim_weights = np.ones(n_sim) / n_sim
         else:

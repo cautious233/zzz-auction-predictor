@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, Field
 
 QUALITY_LABELS: Dict[int, str] = {
@@ -71,7 +71,14 @@ class StatRow(BaseModel):
     total_cells: Optional[int] = None
 
 
+class RankReveal(BaseModel):
+    kind: Literal["quality", "value"]
+    rect: Tuple[int, int, int, int]
+    text: str
+
+
 class AggregateClues(BaseModel):
+    rank_reveals: List[RankReveal] = Field(default_factory=list)
     by_quality: Dict[int, StatRow] = Field(default_factory=dict)
     by_category: Dict[int, StatRow] = Field(default_factory=dict)
     by_cell_size: Dict[int, StatRow] = Field(default_factory=dict)

@@ -14,13 +14,14 @@ VENUE_PROFILES: Dict[str, dict] = {
     "fuhao": {
         "id": "fuhao",
         "name": "富豪场",
-        "value_decay_alpha": 1.0,
+        "value_decay_alpha": 0.14,
+        # Post-patch 20-PNG fit (705 items, mean 7.64M, median 7.19M, avg occ 103.7/120).
         "tier_probs": {
-            1: 0.32,   # C (绿)
-            2: 0.32,   # B (蓝)
-            3: 0.23,   # A (紫)
-            4: 0.105,  # S (金)
-            5: 0.025,  # Z (红)
+            1: 0.130,  # C (绿)
+            2: 0.128,  # B (蓝)
+            3: 0.373,  # A (紫)
+            4: 0.326,  # S (金)
+            5: 0.043,  # Z (红)
         },
     },
     "xingui": {

@@ -25,7 +25,7 @@ from .models import (
     QUALITY_LABELS,
     StatRow,
 )
-from .predictor import AuctionPredictor
+from .predictor import AuctionPredictor, NoRankSamples
 from .settlement import SettlementJournal
 from .vision import BoardVisionParser, MatchStateTracker
 
@@ -135,6 +135,8 @@ class AppEngine:
         self.predictor = AuctionPredictor(self.catalog)
         self._compute_lock = threading.Lock()
         self._snapshot_lock = threading.Lock()
+        self._clue_changed = threading.Condition(self._snapshot_lock)
+        self.clue_revision = time.monotonic_ns()
         self.last_prediction: Optional[PredictionResult] = None
         self._forecast_match = None
         self._forecast_key = None
@@ -152,6 +154,9 @@ class AppEngine:
         st_dict = state.model_dump()
         with self._snapshot_lock:
             self.trace_id = trace_id
+            if self._state_snapshot["clues"] != st_dict["clues"]:
+                self.clue_revision = max(self.clue_revision + 1, time.monotonic_ns())
+                self._clue_changed.notify_all()
             self._state_snapshot = st_dict
             if pred is not self.last_prediction:
                 self._pred_snapshot = pred.model_dump() if pred else None
@@ -174,7 +179,16 @@ class AppEngine:
             state = state.model_copy(update={"board_items": self._forecast_board})
             board = self._seen_board_facts
         started = time.perf_counter()
-        candidate = self.predictor.predict(state, n_sim=LIVE_SIMULATIONS)
+        try:
+            candidate = self.predictor.predict(state, n_sim=LIVE_SIMULATIONS)
+        except NoRankSamples as exc:
+            self._forecast_ready = False
+            self._forecast_key = key
+            self._seen_board_facts = board
+            self._forecast_board = state.board_items
+            elapsed = round((time.perf_counter() - started)*1000, 1)
+            record("forecast_skipped", reason=str(exc), predict_ms=elapsed)
+            return previous, elapsed
         self.last_predict_ms = round((time.perf_counter() - started)*1000, 1)
         self._forecast_key = key
         self._seen_board_facts = board
@@ -208,6 +222,10 @@ class AppEngine:
             pred = self.last_prediction
             predict_ms = 0.0
             if state.in_auction:
+                if state.clues.model_dump(mode="json") != before or self._forecast_match is not state:
+                    # Publish OCR as soon as it is parsed. Retain the last complete
+                    # distribution only if it belongs to the same match.
+                    self._publish_snapshot(state, pred if self._forecast_match is state else None)
                 pred, predict_ms = self._predict_on_evidence(state)
             trace_id = time.monotonic_ns() // 1000
             self._publish_snapshot(state, pred, trace_id)
@@ -401,10 +419,12 @@ def get_state():
         st_dict = engine._state_snapshot
         pr_dict = engine._pred_snapshot
         revision = engine.prediction_revision
+        clue_revision = engine.clue_revision
         trace_id = engine.trace_id
     return {
         "trace_id": trace_id,
         "prediction_revision": revision,
+        "clue_revision": str(clue_revision),
         "capture": {
             "running": engine.worker.running,
             "monitor_index": engine.worker.monitor_index,
@@ -424,3 +444,11 @@ def get_state():
             "venues": [{"id": k, "name": v["name"]} for k, v in VENUE_PROFILES.items()],
         },
     }
+
+
+@app.get("/api/clues")
+def wait_for_clues(since: str = ""):
+    with engine._clue_changed:
+        engine._clue_changed.wait_for(lambda: str(engine.clue_revision) != since, timeout=15)
+        return {"revision": str(engine.clue_revision), "clues": engine._state_snapshot["clues"],
+                "categories": CATEGORY_NAMES}

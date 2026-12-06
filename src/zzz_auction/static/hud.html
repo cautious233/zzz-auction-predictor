@@ -144,11 +144,11 @@
 
     <div class="row2">
       <div class="box">
-        <div class="k">核心区间 P25~P75</div>
+        <div class="k" id="iqrLabel">核心区间 P25~P75</div>
         <div class="v blue" id="iqr">--</div>
       </div>
       <div class="box">
-        <div class="k">建议出价上限</div>
+        <div class="k" id="bidLabel">建议出价上限</div>
         <div class="v green" id="bid">--</div>
       </div>
     </div>
@@ -277,6 +277,26 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape" && !document.getElementById("cluePanel").hidden) showClues(false);
 });
 let lastPaintId = null;
+let chartRevision = null;
+let clueRevision = "";
+function showClueRevision(revision, clues, categories) {
+  if (revision && (!clueRevision || BigInt(revision) > BigInt(clueRevision))) {
+    clueRevision = revision;
+    renderClues(clues, categories);
+  }
+}
+async function followClues() {
+  for (;;) {
+    try {
+      const response = await fetch("/api/clues?since=" + clueRevision, {cache:"no-store"});
+      if (!response.ok) throw new Error("clue update");
+      const update = await response.json();
+      showClueRevision(update.revision, update.clues, update.categories);
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  }
+}
 async function syncControls() {
   if (!hasApi()) return;
   const controls = await window.pywebview.api.get_controls();
@@ -306,6 +326,8 @@ async function poll() {
       : (cap.running ? "监控中 · 未进入拍卖" : "待机（未开始捕获）");
 
     const otherRange = pred && pred.extra_items_iqr;
+    document.getElementById("iqrLabel").textContent = otherRange ? "尾部为空 · 核心区间" : "核心区间 P25~P75";
+    document.getElementById("bidLabel").textContent = otherRange ? "建议出价上限 · 空尾" : "建议出价上限";
     document.getElementById("p98Label").textContent = otherRange ? "2% 上限 · 空尾" : "2% 上限";
     document.getElementById("p98").textContent = pred?.p98 != null ? wan(pred.p98) : (pred?.p98_unavailable_reason || "--");
     document.getElementById("extraP98").textContent = otherRange ? " ／ 有货 " + (pred.extra_items_p98 != null ? wan(pred.extra_items_p98) : "样本不足") : "";
@@ -329,12 +351,15 @@ async function poll() {
       document.getElementById("expectedUnit").textContent = "";
     }
 
-    renderDistribution(pred);
+    if (chartRevision !== d.prediction_revision) {
+      renderDistribution(pred);
+      chartRevision = d.prediction_revision;
+    }
     renderMini(st.board_items || []);
     document.getElementById("itemCount").textContent = (st.board_items || []).length;
 
     const cl = st.clues || {};
-    renderClues(cl, meta.category_names || {});
+    showClueRevision(d.clue_revision, cl, meta.category_names || {});
 
     document.getElementById("footMsg").textContent =
       cap.last_error ? "⚠ " + String(cap.last_error).slice(0, 26) : (cap.running ? "运行中" : "未捕获");
@@ -419,6 +444,7 @@ window.addEventListener("pywebviewready", () => {
   setTimeout(() => { fitted = false; autoFit(); }, 1400);
 });
 
+followClues();
 poll();
 </script>
 </body>
