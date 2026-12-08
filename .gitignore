@@ -20,3 +20,4 @@ Thumbs.db
 
 # Local OCR and timing traces
 /logs/
+/data/settlement_samples/

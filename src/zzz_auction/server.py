@@ -17,6 +17,8 @@ from pydantic import BaseModel
 
 from .capture import ScreenCaptureWorker, list_monitors
 from .catalog import CollectibleCatalog, VENUE_PROFILES
+from . import settlement_capture as samples
+from .hero_skills import effective_clues_with_hero_skill, list_hero_skills
 from .models import (
     CATEGORY_NAMES,
     LABEL_TO_QUALITY,
@@ -34,7 +36,7 @@ LIVE_SIMULATIONS = 1500
 MIN_PUBLISH_SIMULATIONS = 700
 
 
-def forecast_evidence(state):
+def forecast_clues(state):
     clues = state.clues.model_dump(mode="json", exclude={"raw_texts"})
     for field in ("exhausted_qualities", "exhausted_categories", "largest_item_values"):
         clues[field] = sorted(set(clues[field]))
@@ -42,6 +44,10 @@ def forecast_evidence(state):
     # wrapping in the raw copy must not reroll the forecast.
     clues["reveals"] = sorted({s for s in state.clues.raw_texts if s.startswith("随机") or
                                (s.startswith("显示") and "类藏品的" in s)})
+    return json.dumps(clues, sort_keys=True)
+
+
+def forecast_board_facts(state):
     facts = set()
     for b in state.board_items:
         pos = (b.r0, b.c0)
@@ -52,7 +58,7 @@ def forecast_evidence(state):
             value = getattr(b, name)
             if value is not None:
                 facts.add((pos, name, value))
-    return json.dumps(clues, sort_keys=True), facts
+    return facts
 
 app = FastAPI(title="ZZZ 拍卖大亨预测器")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -131,6 +137,10 @@ class AppEngine:
         self.parser = BoardVisionParser()
         self.screenshots = TextScreenshots()
         self.settlements = SettlementJournal(log_dir)
+        self.hero_skill_id = None
+        self.settlement_frame = None
+        self.saved_sample = None
+        self.sample_error = None
         self.tracker = MatchStateTracker(self.parser)
         self.predictor = AuctionPredictor(self.catalog)
         self._compute_lock = threading.Lock()
@@ -171,13 +181,17 @@ class AppEngine:
             self._seen_board_facts.clear()
             self._forecast_board = []
             previous = None
-        clues, board = forecast_evidence(state)
-        key = (self.catalog.venue, clues)
-        if key == self._forecast_key and board <= self._seen_board_facts:
-            return previous, 0.0
+        board = forecast_board_facts(state)
         if board < self._seen_board_facts:
             state = state.model_copy(update={"board_items": self._forecast_board})
             board = self._seen_board_facts
+        if self.hero_skill_id:
+            effective = effective_clues_with_hero_skill(
+                state.clues, self.hero_skill_id, state.round_num, state.board_items)
+            state = state.model_copy(update={"clues": effective})
+        key = (self.catalog.venue, self.hero_skill_id, forecast_clues(state))
+        if key == self._forecast_key and board <= self._seen_board_facts:
+            return previous, 0.0
         started = time.perf_counter()
         try:
             candidate = self.predictor.predict(state, n_sim=LIVE_SIMULATIONS)
@@ -218,6 +232,14 @@ class AppEngine:
                 state.screen_type = "debrief"
             else:
                 state = self.tracker.update(frame_bgr)
+            self.settlement_frame = frame_bgr if state.screen_type == "debrief" else None
+            if state.in_auction:
+                self.saved_sample = self.sample_error = None
+            elif self.settlement_frame is not None and self.saved_sample is None:
+                try:
+                    self._save_settlement_sample()
+                except (OSError, ValueError, RuntimeError, cv2.error) as exc:
+                    self.sample_error = str(exc)
             parsed = time.perf_counter()
             pred = self.last_prediction
             predict_ms = 0.0
@@ -231,7 +253,8 @@ class AppEngine:
             self._publish_snapshot(state, pred, trace_id)
             if state.in_auction and state.screen_type == "board" and pred and self._forecast_ready:
                 bid_state = state.model_copy(update={"board_items": self._forecast_board})
-                self.settlements.bid(trace_id, self.catalog.venue, bid_state, pred, frame_bgr)
+                self.settlements.bid(trace_id, self.catalog.venue, bid_state, pred, frame_bgr,
+                                     hero_skill_id=self.hero_skill_id)
             published = time.perf_counter()
             after = state.clues.model_dump(mode="json")
             ocr = self.parser.ocr_trace
@@ -255,6 +278,34 @@ class AppEngine:
 
             self.screenshots.observe(trace_id, state, ocr, frame_bgr)
 
+    def _save_settlement_sample(self):
+        if self.settlement_frame is None:
+            raise ValueError("当前画面不是结算页")
+        if self.saved_sample is not None:
+            return self.saved_sample
+        frame = self.settlement_frame
+        stats = samples.analyze_settlement_board(self.parser, frame)
+        if not stats["ok"]:
+            raise ValueError(stats["reason"])
+        verified = self.settlements.read(frame, self.parser._ocr_roi, self.parser.read_amount_line)
+        if verified:
+            value, paid, source = verified["value"], verified["cost"], verified["value_source"]
+        else:
+            amounts = samples.extract_settlement_amounts(self.parser, frame)
+            value, paid, source = amounts["value"], amounts["paid"], "column_ocr"
+            if value is None:
+                raise ValueError(amounts["reason"])
+        pred = self.last_prediction
+        venue = self.catalog.venue
+        self.saved_sample = samples.save_sample(frame, venue, VENUE_PROFILES[venue]["name"],
+            stats, value, {"winner_paid": paid, "value_source": source,
+                "predicted_total": round(pred.expected_total) if pred else None,
+                "predicted_p25": round(pred.p25) if pred else None,
+                "predicted_p75": round(pred.p75) if pred else None,
+                "hero_skill_id": self.hero_skill_id, "clues": self.tracker.state.clues.model_dump()})
+        self.sample_error = None
+        return self.saved_sample
+
     def recompute(self) -> Optional[PredictionResult]:
         with self._compute_lock:
             pred, _ = self._predict_on_evidence(self.tracker.state)
@@ -265,6 +316,7 @@ class AppEngine:
         with self._compute_lock:
             self.tracker.reset()
             self.settlements.clear()
+            self.settlement_frame = self.saved_sample = self.sample_error = None
             self._publish_snapshot(self.tracker.state, None)
 
 
@@ -278,6 +330,39 @@ class StartCaptureReq(BaseModel):
 
 class VenueReq(BaseModel):
     venue: str
+
+
+class HeroReq(BaseModel):
+    skill_id: Optional[str] = None
+
+
+@app.post("/api/hero")
+def set_hero(req: HeroReq):
+    if req.skill_id is not None and not any(h["id"] == req.skill_id for h in list_hero_skills()):
+        raise HTTPException(status_code=400, detail="未知角色技能")
+    with engine._compute_lock:
+        engine.hero_skill_id = req.skill_id
+        state = engine.tracker.state
+        if state.in_auction:
+            pred, _ = engine._predict_on_evidence(state)
+            engine._publish_snapshot(state, pred)
+    return get_state()
+
+
+@app.get("/api/samples")
+def get_samples():
+    rows = samples.list_samples()
+    return {"count": len(rows), "samples": rows[-30:], "last_error": engine.sample_error}
+
+
+@app.post("/api/samples/capture")
+def capture_sample():
+    with engine._compute_lock:
+        try:
+            row = engine._save_settlement_sample()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "record": row}
 
 
 @app.post("/api/venue")
@@ -440,6 +525,8 @@ def get_state():
             "quality_labels": QUALITY_LABELS,
             "category_names": CATEGORY_NAMES,
             "sprites_loaded": len(engine.parser.sprites),
+            "hero_skill_id": engine.hero_skill_id,
+            "hero_skills": list_hero_skills(),
             "venue": engine.catalog.venue,
             "venues": [{"id": k, "name": v["name"]} for k, v in VENUE_PROFILES.items()],
         },

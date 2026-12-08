@@ -245,6 +245,9 @@
         <option value="xingui">新贵场</option>
         <option value="dazhong">大众场</option>
       </select>
+      <select id="heroSelect" aria-label="竞拍角色技能" onchange="changeHero()">
+        <option value="">无角色技能</option>
+      </select>
       <h1>绝区零 · 拍卖大亨实时预测器</h1>
       <span id="statusText" style="font-size:13px;color:var(--muted);">
         <span id="statusDot" class="status-dot"></span><span id="statusLabel">待机中</span>
@@ -366,6 +369,12 @@
     </div>
   </div>
 
+  <section class="card" style="margin:0 16px 16px">
+    <div class="card-title"><span>结算样本</span><span id="sampleCount"></span></div>
+    <div id="sampleList"></div>
+    <button onclick="captureSample()">补存当前结算画面</button>
+    <span id="sampleMsg" role="status"></span>
+  </section>
   <script src="/static/clue-lines.js"></script>
   <script>
     const CAT_SHORT = {1:"战", 2:"工", 3:"珠", 4:"音", 5:"收", 6:"服"};
@@ -455,6 +464,36 @@
     async function resetMatch() {
       await fetch("/api/reset", {method: "POST"});
       await pollState();
+    }
+
+    async function changeHero() {
+      const skill_id = document.getElementById("heroSelect").value || null;
+      await fetch("/api/hero", {method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({skill_id})});
+      await pollState();
+    }
+
+    let lastSamplePoll = 0;
+    async function loadSamples() {
+      lastSamplePoll = Date.now();
+      const res = await fetch("/api/samples", {cache:"no-store"});
+      if (!res.ok) return;
+      const data = await res.json();
+      document.getElementById("sampleCount").textContent = data.count + " 局";
+      document.getElementById("sampleList").replaceChildren(...data.samples.slice(-5).reverse().map(s => {
+        const line = document.createElement("div");
+        line.textContent = [s.venue_name, "箱值 " + fmt(s.settlement_value),
+          "获拍价 " + fmt(s.winner_paid), s.board_cells + " 格"].join(" · ");
+        return line;
+      }));
+      document.getElementById("sampleMsg").textContent = data.last_error || "";
+    }
+
+    async function captureSample() {
+      const res = await fetch("/api/samples/capture", {method:"POST"});
+      const data = await res.json();
+      await loadSamples();
+      document.getElementById("sampleMsg").textContent = res.ok ? "已保存 " + data.record.file : data.detail;
     }
 
     async function setHighestQuality(qLabel) {
@@ -572,6 +611,12 @@
         const data = await res.json();
         const cap = data.capture;
         const st = data.state;
+        const hero = document.getElementById("heroSelect");
+        if (hero.options.length === 1) {
+          for (const h of data.meta.hero_skills || []) hero.add(new Option(h.label, h.id));
+        }
+        hero.value = data.meta.hero_skill_id || "";
+        if (st.screen_type === "debrief" && Date.now() - lastSamplePoll > 4000) loadSamples();
         const pred = data.prediction;
 
         if (data.meta && data.meta.venue) {
@@ -650,6 +695,7 @@
     }
 
     loadMonitors();
+    loadSamples();
     onKindChange();
     pollLoop();
   </script>
